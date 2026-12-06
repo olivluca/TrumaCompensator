@@ -2,14 +2,65 @@
 #include "wifi.h"
 #include <ESP32MQTTClient.h>
 #include <WiFi.h>
+#include <Wire.h>
+#include <string>
 #include <Adafruit_BMP280.h>
 #include <ArduinoOTA.h>
 #include <esp_task_wdt.h>
 #include "compensator.hpp"
 
-#define INPIN  13
-#define TESTPIN 12
-#define OUTPIN 14
+// --- board pin mapping ---
+// ESP32 devkit: input 13, test output 12, normal output 14, I2C 21/22.
+//
+// ESP32-C3 SuperMini: only GPIO0-10 and GPIO20/21 are broken out; GPIO12-17
+// belong to the on-chip SPI flash.  The heater signals use GPIO1/3/10 and I2C
+// uses GPIO6/7, so the default I2C pins (8/9) stay free for the onboard LED
+// (GPIO8, active low) and the BOOT button (GPIO9).
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  #ifndef INPIN
+  #define INPIN 1
+  #endif
+  #ifndef TESTPIN
+  #define TESTPIN 3
+  #endif
+  #ifndef OUTPIN
+  #define OUTPIN 10
+  #endif
+  #ifndef I2C_SDA_PIN
+  #define I2C_SDA_PIN 6
+  #endif
+  #ifndef I2C_SCL_PIN
+  #define I2C_SCL_PIN 7
+  #endif
+  #ifndef STATUS_LED_PIN
+  #define STATUS_LED_PIN 8
+  #endif
+  #ifndef STATUS_LED_ACTIVE_LOW
+  #define STATUS_LED_ACTIVE_LOW true
+  #endif
+#else
+  #ifndef INPIN
+  #define INPIN 13
+  #endif
+  #ifndef TESTPIN
+  #define TESTPIN 12
+  #endif
+  #ifndef OUTPIN
+  #define OUTPIN 14
+  #endif
+  #ifndef I2C_SDA_PIN
+  #define I2C_SDA_PIN 21
+  #endif
+  #ifndef I2C_SCL_PIN
+  #define I2C_SCL_PIN 22
+  #endif
+  #ifndef STATUS_LED_PIN
+  #define STATUS_LED_PIN BUILTIN_LED
+  #endif
+  #ifndef STATUS_LED_ACTIVE_LOW
+  #define STATUS_LED_ACTIVE_LOW false
+  #endif
+#endif
 
 #define STATUS_TOPIC "trumacomp/status/online"
 #define STATUS_OFFLINE "offline"
@@ -47,11 +98,9 @@ int mqttconnections = 0;
 
 //see
 //https://www.circuitstate.com/pinouts/doit-esp32-devkit-v1-wifi-development-board-pinout-diagram-and-reference/
-//for pin out
-// SCL -> D22
-// SDA -> D21
+//for the ESP32 devkit pinout; the board-specific I2C pins are set above.
 Adafruit_BMP280 bmp;
-TCompensator compensator(INPIN,OUTPIN,TESTPIN);
+TCompensator compensator(INPIN,OUTPIN,TESTPIN,STATUS_LED_PIN,STATUS_LED_ACTIVE_LOW);
 float compensation_factor = 9.0; //9% starting value
 boolean bmpok;
 boolean simulate_altitude;
@@ -83,6 +132,10 @@ void setup() {
   serial_debug = true;
   compensator.SetSerialDebug(true);
   */
+
+  // Select the I2C pins before Adafruit_BMP280::begin() starts the bus with
+  // Wire.begin().  Wire.setPins() stores the pins without initializing the bus.
+  Wire.setPins(I2C_SDA_PIN, I2C_SCL_PIN);
 
   if (!bmp.begin(BMP280_ADDRESS, BMP280_CHIPID)) {
     /* too early to have serial debug, will report to the mqtt broker 

@@ -13,6 +13,9 @@ class TCompensator {
         int Foutput;
         //test pulses 
         int Ftestpin;
+        //status led, -1 disables it
+        int Fledpin;
+        bool Fled_active_low;
         unsigned long Foutput_pulse_start;
         boolean Fidle_memory;
 
@@ -88,7 +91,8 @@ class TCompensator {
                             uint32_t c = 0, uint32_t d = 0);
 
     public:
-        TCompensator(int input, int output, int testpin);
+        TCompensator(int input, int output, int testpin, int ledpin = -1,
+                     bool led_active_low = false);
         void Begin();
         void Loop();
         void InterruptManager();

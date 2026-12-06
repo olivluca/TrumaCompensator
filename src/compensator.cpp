@@ -42,11 +42,14 @@ static void im(void *arg)
   static_cast<TCompensator*>(arg)->InterruptManager();
 }
 
-TCompensator::TCompensator(int input, int output, int testpin)
+TCompensator::TCompensator(int input, int output, int testpin, int ledpin,
+                           bool led_active_low)
 {
     Finput=input;
     Foutput=output;
     Ftestpin=testpin;
+    Fledpin=ledpin;
+    Fled_active_low=led_active_low;
 
     portMUX_INITIALIZE(&Fmutex);
 
@@ -70,7 +73,11 @@ TCompensator::TCompensator(int input, int output, int testpin)
 
 void TCompensator::Begin()
 {
-    pinMode(BUILTIN_LED, OUTPUT);
+    if (Fledpin >= 0) {
+        pinMode(Fledpin, OUTPUT);
+        //start with the led off
+        digitalWrite(Fledpin, Fled_active_low ? HIGH : LOW);
+    }
     pinMode(Finput, INPUT_PULLUP);
 
     //normal output: hardware pwm, starts with the pin held low (0% duty)
@@ -338,7 +345,13 @@ void TCompensator::Loop()
     ledcWrite(OUTPUT_PWM_CHANNEL, outDuty);
     Foutput_duty_written = outDuty;
   }
-  digitalWrite(BUILTIN_LED, outBurst ? HIGH : LOW);
+  if (Fledpin >= 0) {
+    bool ledOn = outBurst;
+    if (Fled_active_low) {
+      ledOn = !ledOn;
+    }
+    digitalWrite(Fledpin, ledOn ? HIGH : LOW);
+  }
 
   // --- test output: hardware pwm, same 40ms bursts, polarity selectable ---
   uint8_t testOn = Ftest_pulse_on;
