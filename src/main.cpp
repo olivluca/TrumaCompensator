@@ -218,9 +218,9 @@ void loop() {
   esp_task_wdt_reset();
   delay(1000);
   if (mqtt_publish) {
-    mqttClient.publish("trumacomp/status/infreq",String(compensator.InputFrequency()));
-    mqttClient.publish("trumacomp/status/outfreq",String(compensator.OutputFrequency()));
-    mqttClient.publish("trumacomp/status/dutycycle",String(compensator.DutyCycle()));
+    mqttClient.publish("trumacomp/status/infreq",String(compensator.InputFrequency()).c_str());
+    mqttClient.publish("trumacomp/status/outfreq",String(compensator.OutputFrequency()).c_str());
+    mqttClient.publish("trumacomp/status/dutycycle",String(compensator.DutyCycle()).c_str());
   }
   // Sample pressure/temperature less often than the 1 s main-loop cadence and
   // smooth the resulting pressure altitude.  bmp_sampled makes the very first
@@ -233,7 +233,7 @@ void loop() {
     float temperature = bmp.readTemperature();
     float pressure = bmp.readPressure(); // Pa
     if (mqtt_publish) {
-      mqttClient.publish("trumacomp/status/temperature",String(temperature));
+      mqttClient.publish("trumacomp/status/temperature",String(temperature).c_str());
     }
     if (serial_debug) {
       Serial.print("Temperature ");
@@ -276,9 +276,9 @@ void loop() {
     float compensation=altitude*compensation_factor/1000.0;
     compensator.SetCompensation(compensation);
     if (mqtt_publish) {
-      mqttClient.publish("trumacomp/status/altitude",String(altitude));
-      mqttClient.publish("trumacomp/status/compensation",String(compensation));
-      mqttClient.publish("trumacomp/status/micros",String(micros()));
+      mqttClient.publish("trumacomp/status/altitude",String(altitude).c_str());
+      mqttClient.publish("trumacomp/status/compensation",String(compensation).c_str());
+      mqttClient.publish("trumacomp/status/micros",String(micros()).c_str());
     }
     if (serial_debug) {
       Serial.print("Pressure altitude ");
@@ -398,7 +398,9 @@ void callback_publish(const String& payload) {
   }
 }
 
-void mqtt_callback(const String& topic, const String& payload) {
+void mqtt_callback(const std::string& topic_std, const std::string& payload_std) {
+  String topic(topic_std.c_str());
+  String payload(payload_std.c_str());
   if (serial_debug) {
     Serial.print("Received mqtt message [");
     Serial.print(topic);
@@ -443,7 +445,7 @@ void PublishStatus() {
 
 // connection to the broker established, subscribe to the settings and
 // publish the status
-void onConnectionEstablishedCallback(esp_mqtt_client_handle_t client) {
+void onMqttConnect(esp_mqtt_client_handle_t client) {
   mqttok=true;
   if (serial_debug) {
     Serial.println("mqtt connected");
