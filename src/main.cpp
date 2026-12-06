@@ -45,6 +45,10 @@ void CompensatorLoop(void * pvParameters);
 
 void setup() {
   Serial.begin(115200);
+
+  //configure the pins and attach the input edge interrupt
+  compensator.Begin();
+
   /*
   serial_debug = true;
   compensator.SetSerialDebug(true);
@@ -221,6 +225,8 @@ void loop() {
       Serial.println("%");
     }
   }
+  //print the debug messages queued by the input interrupt
+  compensator.FlushDebugEvents();
 }
 
 /* mqtt handling */
