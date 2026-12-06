@@ -15,6 +15,33 @@
 #define STATUS_OFFLINE "offline"
 #define STATUS_ONLINE "online"
 
+// --- standard atmosphere ---
+// The BMP280 is inside the cabin, so its temperature is not the combustion
+// intake temperature and cannot be used to compute the air density.  The best
+// available estimate of the outside air is therefore the ISA pressure altitude
+// derived from the measured pressure.
+#define ISA_T0 288.15f                    // K, ISA sea-level temperature
+#define ISA_LAPSE_RATE 0.0065f            // K/m
+#define ISA_SEA_LEVEL_PRESSURE 101325.0f  // Pa
+#define ISA_PRESSURE_EXPONENT 5.25588f    // g/(R*L)
+#define ISA_ALTITUDE_FACTOR (ISA_T0 / ISA_LAPSE_RATE) // ~44330.8 m
+
+// Read the sensor less often than the 1 s main loop and smooth the result.  The
+// BMP itself already applies a X16 IIR filter, so this mainly removes the last
+// few counts of sensor noise and prevents the fuel rate from following them.
+#define BMP_SAMPLE_INTERVAL_MS 5000UL
+#define ALTITUDE_ALPHA 0.2f // EMA weight; ~25 s time constant at 5 s
+
+// ISA pressure altitude from pressure in Pa.
+static float PressureAltitude(float pressure_pa) {
+  if (pressure_pa <= 0.0f) {
+    return NAN;
+  }
+  return ISA_ALTITUDE_FACTOR *
+         (1.0f - powf(pressure_pa / ISA_SEA_LEVEL_PRESSURE,
+                      1.0f / ISA_PRESSURE_EXPONENT));
+}
+
 int wificonnections = 0;
 int mqttconnections = 0;
 
@@ -29,6 +56,9 @@ float compensation_factor = 9.0; //9% starting value
 boolean bmpok;
 boolean simulate_altitude;
 float simulated_altitude;
+float smoothed_altitude = -1.0f; // -1: no valid sample yet
+unsigned long last_bmp_sample = 0;
+bool bmp_sampled = false;
 
 boolean serial_debug = false;
 
@@ -192,23 +222,56 @@ void loop() {
     mqttClient.publish("trumacomp/status/outfreq",String(compensator.OutputFrequency()));
     mqttClient.publish("trumacomp/status/dutycycle",String(compensator.DutyCycle()));
   }
-  if (bmpok) {
+  // Sample pressure/temperature less often than the 1 s main-loop cadence and
+  // smooth the resulting pressure altitude.  bmp_sampled makes the very first
+  // reading happen immediately instead of after the first interval.
+  if (bmpok &&
+      (!bmp_sampled || millis() - last_bmp_sample >= BMP_SAMPLE_INTERVAL_MS)) {
+    bmp_sampled = true;
+    last_bmp_sample = millis();
+
     float temperature = bmp.readTemperature();
+    float pressure = bmp.readPressure(); // Pa
     if (mqtt_publish) {
       mqttClient.publish("trumacomp/status/temperature",String(temperature));
     }
     if (serial_debug) {
       Serial.print("Temperature ");
-      Serial.println(temperature);
+      Serial.print(temperature);
+      Serial.print(" C, pressure ");
+      Serial.print(pressure);
+      Serial.println(" Pa");
+    }
+
+    float pressure_altitude = PressureAltitude(pressure);
+    if (!isnan(pressure_altitude)) {
+      if (pressure_altitude < 0) {
+        pressure_altitude = 0;
+      }
+      if (pressure_altitude > 3000) {
+        pressure_altitude = 3000;
+      }
+      if (smoothed_altitude < 0) {
+        smoothed_altitude = pressure_altitude; // first valid sample
+      } else {
+        smoothed_altitude +=
+            ALTITUDE_ALPHA * (pressure_altitude - smoothed_altitude);
+      }
     }
   }
-  if (bmpok || simulate_altitude) {
-    float altitude;
-    if (simulate_altitude) {
-      altitude=simulated_altitude;
-    } else {
-      altitude=bmp.readAltitude(1013.25);
-    }
+
+  // Simulated altitude bypasses the sensor and the filter so it can be used to
+  // test the mechanism immediately.
+  float altitude;
+  bool have_altitude = false;
+  if (simulate_altitude) {
+    altitude = simulated_altitude;
+    have_altitude = true;
+  } else if (bmpok && smoothed_altitude >= 0) {
+    altitude = smoothed_altitude;
+    have_altitude = true;
+  }
+  if (have_altitude) {
     //the compensation_factor is for every 1000m of altitude
     float compensation=altitude*compensation_factor/1000.0;
     compensator.SetCompensation(compensation);
@@ -218,7 +281,7 @@ void loop() {
       mqttClient.publish("trumacomp/status/micros",String(micros()));
     }
     if (serial_debug) {
-      Serial.print("Approx. altitude  ");
+      Serial.print("Pressure altitude ");
       Serial.print(altitude);
       Serial.print(" m, compensation ");
       Serial.print(compensation);
