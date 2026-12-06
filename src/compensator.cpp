@@ -1,6 +1,11 @@
 #include "compensator.hpp"
 
 #define PULSE_DURATION 40000 //40ms
+//the output burst is gated on the same 3ms pwm grid, so its real high time is
+//always an integer number of periods (39.0 or 42.0ms for a 40ms request).
+//43ms spans 14 or 15 periods, so the burst is never shorter than the nominal
+//40ms, at the cost of a small deliberate increase in the energisation time.
+#define OUTPUT_PULSE_DURATION 43000 //43ms
 #define MIN_PULSE_INTERVAL (PULSE_DURATION*2)
 #define ONESECOND 1000000
 
@@ -338,7 +343,7 @@ void TCompensator::Loop()
     if (now-Foutput_pulse_start>=outInterval) {
       Foutput_pulse_start=now;
     }
-    outBurst = (now-Foutput_pulse_start) < PULSE_DURATION;
+    outBurst = (now-Foutput_pulse_start) < OUTPUT_PULSE_DURATION;
   }
   uint32_t outDuty = outBurst ? RatioToDuty(pwmOn, pwmTime) : 0;
   if (outDuty != Foutput_duty_written) {
