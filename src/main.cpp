@@ -119,7 +119,8 @@ unsigned long last_bmp_sample;
 
 boolean serial_debug = false;
 
-boolean mqtt_publish = false;
+boolean mqtt_publish = true;
+int publish_cycles = -1;
 
 unsigned int lastwifi;
 boolean wifistarted = false;
@@ -280,6 +281,13 @@ void loop() {
   esp_task_wdt_reset();
   delay(1000);
   if (mqtt_publish) {
+    if (publish_cycles++ >= 1) {
+      publish_cycles = 0;
+    }
+  } else {
+    publish_cycles = -1;
+  }
+  if (publish_cycles == 0) {
     mqttClient.publish("trumacomp/status/infreq",FloatToPayload(compensator.InputFrequency()/1000.0));
     mqttClient.publish("trumacomp/status/outfreq",FloatToPayload(compensator.OutputFrequency()/1000.0));
     mqttClient.publish("trumacomp/status/dutycycle",FloatToPayload(compensator.DutyCycle()));
@@ -336,10 +344,9 @@ void loop() {
     //the compensation_factor is for every 1000m of altitude
     float compensation=altitude*compensation_factor/1000.0;
     compensator.SetCompensation(compensation);
-    if (mqtt_publish) {
+    if (publish_cycles == 0) {
       mqttClient.publish("trumacomp/status/altitude",FloatToPayload(altitude));
       mqttClient.publish("trumacomp/status/compensation",FloatToPayload(compensation));
-      mqttClient.publish("trumacomp/status/micros",std::to_string(micros()));
     }
     if (serial_debug) {
       Serial.print("Pressure altitude ");
