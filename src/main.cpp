@@ -93,6 +93,15 @@ static float PressureAltitude(float pressure_pa) {
                       1.0f / ISA_PRESSURE_EXPONENT));
 }
 
+// ESP32MQTTClient 1.1.5 publishes std::string, not Arduino String.  Format the
+// float here directly so the payload never passes through the Arduino String
+// type.  Two decimals matches the old String(float) default.
+static std::string FloatToPayload(float value) {
+  char buffer[24];
+  snprintf(buffer, sizeof(buffer), "%.2f", value);
+  return std::string(buffer);
+}
+
 int wificonnections = 0;
 int mqttconnections = 0;
 
@@ -271,9 +280,9 @@ void loop() {
   esp_task_wdt_reset();
   delay(1000);
   if (mqtt_publish) {
-    mqttClient.publish("trumacomp/status/infreq",String(compensator.InputFrequency()).c_str());
-    mqttClient.publish("trumacomp/status/outfreq",String(compensator.OutputFrequency()).c_str());
-    mqttClient.publish("trumacomp/status/dutycycle",String(compensator.DutyCycle()).c_str());
+    mqttClient.publish("trumacomp/status/infreq",FloatToPayload(compensator.InputFrequency()/1000.0));
+    mqttClient.publish("trumacomp/status/outfreq",FloatToPayload(compensator.OutputFrequency()/1000.0));
+    mqttClient.publish("trumacomp/status/dutycycle",FloatToPayload(compensator.DutyCycle()));
   }
   // Sample pressure/temperature less often than the 1 s main-loop cadence and
   // smooth the resulting pressure altitude.  bmp_sampled makes the very first
@@ -286,7 +295,7 @@ void loop() {
     float temperature = bmp.readTemperature();
     float pressure = bmp.readPressure(); // Pa
     if (mqtt_publish) {
-      mqttClient.publish("trumacomp/status/temperature",String(temperature).c_str());
+      mqttClient.publish("trumacomp/status/temperature",FloatToPayload(temperature));
     }
     if (serial_debug) {
       Serial.print("Temperature ");
@@ -329,9 +338,9 @@ void loop() {
     float compensation=altitude*compensation_factor/1000.0;
     compensator.SetCompensation(compensation);
     if (mqtt_publish) {
-      mqttClient.publish("trumacomp/status/altitude",String(altitude).c_str());
-      mqttClient.publish("trumacomp/status/compensation",String(compensation).c_str());
-      mqttClient.publish("trumacomp/status/micros",String(micros()).c_str());
+      mqttClient.publish("trumacomp/status/altitude",FloatToPayload(altitude));
+      mqttClient.publish("trumacomp/status/compensation",FloatToPayload(compensation));
+      mqttClient.publish("trumacomp/status/micros",std::to_string(micros()));
     }
     if (serial_debug) {
       Serial.print("Pressure altitude ");
@@ -354,7 +363,7 @@ esp_err_t handleMQTT(esp_mqtt_event_handle_t event) {
   return ESP_OK;
 }
 
-void callback_testpulse(const String& payload) {
+void callback_testpulse(const std::string& payload) {
   int test_pulse_interval=atoi(payload.c_str())*1000;
   compensator.SetTestPulseInterval(test_pulse_interval);
   if (serial_debug) {
@@ -363,7 +372,7 @@ void callback_testpulse(const String& payload) {
   }
 }
 
-void callback_testpulsedutycycle(const String& payload) {
+void callback_testpulsedutycycle(const std::string& payload) {
   int test_pulse_duty_cycle=atoi(payload.c_str());
   compensator.SetTestPulseDutyCycle(test_pulse_duty_cycle);
   if (serial_debug) {
@@ -372,7 +381,7 @@ void callback_testpulsedutycycle(const String& payload) {
   }
 }
 
-void callback_compensation(const String& payload) {
+void callback_compensation(const std::string& payload) {
   float new_compensation_factor=atof(payload.c_str());
   if (new_compensation_factor>=0.0 && new_compensation_factor<=20.0) {
       compensation_factor=new_compensation_factor;
@@ -387,7 +396,7 @@ void callback_compensation(const String& payload) {
   }
 }
 
-void callback_altitude(const String& payload) {
+void callback_altitude(const std::string& payload) {
   float new_altitude=atof(payload.c_str());
   if (new_altitude>=0.0) {
     simulated_altitude=new_altitude;
@@ -405,7 +414,7 @@ void callback_altitude(const String& payload) {
   }
 }
 
-void callback_debug(const String& payload) {
+void callback_debug(const std::string& payload) {
   boolean old_serial_debug = serial_debug;
   serial_debug=(payload=="1" || payload=="yes" || payload=="true");
   compensator.SetSerialDebug(serial_debug);
@@ -422,7 +431,7 @@ void callback_debug(const String& payload) {
   }
 }
 
-void callback_level(const String& payload) {
+void callback_level(const std::string& payload) {
   uint8_t level;
   if (payload=="1" || payload=="HIGH" || payload=="high") {
     level = HIGH;
@@ -440,7 +449,7 @@ void callback_level(const String& payload) {
   }
 }
 
-void callback_publish(const String& payload) {
+void callback_publish(const std::string& payload) {
   mqtt_publish=(payload=="1" || payload=="yes" || payload=="true");
   if (serial_debug) {
     if (mqtt_publish) {
@@ -451,14 +460,12 @@ void callback_publish(const String& payload) {
   }
 }
 
-void mqtt_callback(const std::string& topic_std, const std::string& payload_std) {
-  String topic(topic_std.c_str());
-  String payload(payload_std.c_str());
+void mqtt_callback(const std::string& topic, const std::string& payload) {
   if (serial_debug) {
     Serial.print("Received mqtt message [");
-    Serial.print(topic);
+    Serial.print(topic.c_str());
     Serial.print("] payload \"");
-    Serial.print(payload);
+    Serial.print(payload.c_str());
     Serial.print("\" ");
   }
   if (topic=="trumacomp/set/testpulse") {
