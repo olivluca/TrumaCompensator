@@ -115,8 +115,7 @@ boolean bmpok;
 boolean simulate_altitude;
 float simulated_altitude;
 float smoothed_altitude = -1.0f; // -1: no valid sample yet
-unsigned long last_bmp_sample = 0;
-bool bmp_sampled = false;
+unsigned long last_bmp_sample;
 
 boolean serial_debug = false;
 
@@ -165,6 +164,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(WLAN_SSID, WLAN_PASS);
   lastwifi=millis();
+  last_bmp_sample=lastwifi - BMP_SAMPLE_INTERVAL_MS;
 
   //starts the mqtt connection to the broker
   mqttClient.setURI(MQTT_URI, MQTT_USERNAME, MQTT_PASSWORD);
@@ -285,11 +285,10 @@ void loop() {
     mqttClient.publish("trumacomp/status/dutycycle",FloatToPayload(compensator.DutyCycle()));
   }
   // Sample pressure/temperature less often than the 1 s main-loop cadence and
-  // smooth the resulting pressure altitude.  bmp_sampled makes the very first
-  // reading happen immediately instead of after the first interval.
-  if (bmpok &&
-      (!bmp_sampled || millis() - last_bmp_sample >= BMP_SAMPLE_INTERVAL_MS)) {
-    bmp_sampled = true;
+  // smooth the resulting pressure altitude.
+  // The first reading happens immediately because last_bmp_sample is initialized
+  // in the past by BMP_SAMPLE_INTERVAL_MS
+  if (bmpok && millis() - last_bmp_sample >= BMP_SAMPLE_INTERVAL_MS) {
     last_bmp_sample = millis();
 
     float temperature = bmp.readTemperature();
