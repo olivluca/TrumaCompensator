@@ -47,7 +47,7 @@ class TCompensator {
 
         // --- test pulse state, shared between TestLoop() and the MQTT setters ---
         //interval of the test pulses
-        volatile unsigned long Ftest_pulse_interval=500*1000;
+        volatile unsigned long Ftest_pulse_interval=0;
         //duty cycle of the test pulses
         volatile unsigned int Ftest_pulse_duty_cycle=100;
         volatile uint8_t Ftest_pulse_on=LOW; //to mimic the inversion by the optocoupler
