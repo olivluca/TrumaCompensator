@@ -90,6 +90,22 @@
 #define BMP_SAMPLE_INTERVAL_MS 5000UL
 #define ALTITUDE_ALPHA 0.2f // EMA weight; ~25 s time constant at 5 s
 
+// The correction is specified up to 3000 m.  Everything is clamped to this
+// range so a bad sensor reading or a typo in a set/altitude command cannot push
+// the fuel reduction beyond what the heater can take.
+#define ALTITUDE_MIN 0.0f
+#define ALTITUDE_MAX 3000.0f
+
+static float ClampAltitude(float altitude) {
+  if (altitude < ALTITUDE_MIN) {
+    return ALTITUDE_MIN;
+  }
+  if (altitude > ALTITUDE_MAX) {
+    return ALTITUDE_MAX;
+  }
+  return altitude;
+}
+
 // ISA pressure altitude from pressure in Pa.
 static float PressureAltitude(float pressure_pa) {
   if (pressure_pa <= 0.0f) {
@@ -424,12 +440,7 @@ void loop() {
 
     float pressure_altitude = PressureAltitude(pressure);
     if (!isnan(pressure_altitude)) {
-      if (pressure_altitude < 0) {
-        pressure_altitude = 0;
-      }
-      if (pressure_altitude > 3000) {
-        pressure_altitude = 3000;
-      }
+      pressure_altitude = ClampAltitude(pressure_altitude);
       if (smoothed_altitude < 0) {
         smoothed_altitude = pressure_altitude; // first valid sample
       } else {
@@ -451,6 +462,9 @@ void loop() {
     have_altitude = true;
   }
   if (have_altitude) {
+    //clamp once more where the correction is derived, so neither path (sensor
+    //or simulated) can exceed the supported range
+    altitude = ClampAltitude(altitude);
     //the compensation_factor is for every 1000m of altitude
     float compensation=altitude*compensation_factor/1000.0;
     compensator.SetCompensation(compensation);
@@ -523,7 +537,7 @@ void callback_compensation(const std::string& payload) {
 void callback_altitude(const std::string& payload) {
   float new_altitude=atof(payload.c_str());
   if (new_altitude>=0.0) {
-    simulated_altitude=new_altitude;
+    simulated_altitude=ClampAltitude(new_altitude);
     simulate_altitude=true;
   } else {
     simulate_altitude=false;
@@ -532,6 +546,12 @@ void callback_altitude(const std::string& payload) {
     if (new_altitude>=0.0) {
       Serial.print("Simulating altitude ");
       Serial.print(simulated_altitude);
+      Serial.print(" m");
+      if (new_altitude>ALTITUDE_MAX) {
+        Serial.print(" (capped from ");
+        Serial.print(new_altitude);
+        Serial.print(")");
+      }
     } else {
       Serial.print("Stop simulating altitude");
     }
@@ -627,7 +647,7 @@ static void PrintSerialHelp() {
   Serial.println("  testpulse <ms>       test pulse interval, 0 disables");
   Serial.println("  testlevel <0|1>      test pulse idle level");
   Serial.println("  dutycycle <percent>  test pulse duty cycle");
-  Serial.println("  altitude <m>         simulated altitude, -1 stops simulating");
+  Serial.println("  altitude <m>         simulated altitude 0..3000m, -1 stops");
   Serial.println("  compensation <pct>   compensation factor per 1000m, 0..20");
   Serial.println("  debug <0|1>          verbose serial output");
   Serial.println("  publish <0|1>        mqtt publishing");
