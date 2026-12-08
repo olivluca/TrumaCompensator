@@ -24,11 +24,9 @@ class TCompensator {
         volatile unsigned long Finput_pulse_start;
         //interval between the two last input pulses
         volatile unsigned long Finput_pulse_interval;
-        //compensated interval between two output pulses
-        volatile unsigned long Foutput_pulse_interval;
         //measured input frequency * 1000
         volatile unsigned long Finput_frequency;
-        //calculated output frequency * 1000
+        //compensated output frequency * 1000, derived in Loop()
         volatile unsigned long Foutput_frequency;
         //waiting for the first input pulse
         volatile boolean Fidle;
@@ -36,6 +34,11 @@ class TCompensator {
         volatile unsigned long FPwmTime;
         volatile unsigned long FPwmOnTime;
         volatile int FDutyCycle;
+
+        // --- only touched by Loop() (task context) ---
+        //Finput_pulse_start of the last measurement already reported to the
+        //debug log
+        unsigned long Flast_input_start;
 
         // --- only touched by the ISR ---
         unsigned long FNextPwmTime;

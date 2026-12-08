@@ -72,7 +72,7 @@ TCompensator::TCompensator(int input, int output, int testpin, int ledpin,
     //bootstrap state, so the first edges never use uninitialised values
     Finput_pulse_start=0;
     Finput_pulse_interval=2*ONESECOND;
-    Foutput_pulse_interval=0;
+    Flast_input_start=0;
     FPulseCount=0;
     FRisingEdgeTime=micros();
     ResetPwm();
@@ -125,7 +125,6 @@ void TCompensator::InterruptManager() {
         FPulseCount=0;
         ResetPwm();
         Finput_pulse_start=now;
-        Foutput_pulse_interval=0; //unknown, block the output pulse generation
         Finput_pulse_interval=2 * ONESECOND; //unknown, start with 2 seconds
         Fidle=false;
       } else {
@@ -138,22 +137,10 @@ void TCompensator::InterruptManager() {
           FPulseCount=0;
           Finput_pulse_interval=now-Finput_pulse_start;
           Finput_pulse_start=now;
-          //frequencies in Hz*1000, maybe it's excessive
+          //frequencies in Hz*1000, maybe it's excessive.  The compensated
+          //output frequency is derived in Loop(), so that a compensation
+          //change is applied without waiting for the next input pulse.
           Finput_frequency = ONESECOND * 1000 / Finput_pulse_interval;
-          Foutput_frequency = Finput_frequency - Finput_frequency * Fcompensation / 1000; //compensation is % x 10 
-          if (Foutput_frequency>0) {
-            //convert frequency back to interval
-            Foutput_pulse_interval=ONESECOND * 1000/Foutput_frequency;
-            if (Fserial_debug) {
-              PushDebugEvent(DEBUG_INTERVAL, Finput_pulse_interval,
-                             Finput_frequency, Foutput_frequency,
-                             Foutput_pulse_interval);
-            }
-          } else {
-            if (Fserial_debug) {
-              PushDebugEvent(DEBUG_OUTPUT_LOW, Foutput_frequency);
-            }
-          }
         } else {
           //not a real pulse, part of the pwm cycle: measure the period between
           //the two sub-pulses, the on-time is measured on the falling edge below
@@ -328,11 +315,38 @@ void TCompensator::Loop()
     }
   }
   boolean idle = Fidle;
-  unsigned long outInterval = Foutput_pulse_interval;
+  unsigned long inFreq = Finput_frequency;
+  unsigned long inInterval = Finput_pulse_interval;
+  unsigned long inStart = Finput_pulse_start;
   unsigned long pwmTime = FPwmTime;
   unsigned long pwmOn = FPwmOnTime;
   portEXIT_CRITICAL(&Fmutex);
 
+  //The compensated output frequency depends on the compensation, which the
+  //main thread can change at any time, so it is derived here instead of in
+  //the ISR: a change is applied on the next burst rather than at the next
+  //input pulse.  Until the first interval is measured the input frequency is
+  //0 and the output interval stays 0, which blocks the output.
+  Foutput_frequency = (inFreq > 0) ?
+      inFreq - inFreq * Fcompensation / 1000 : 0; //compensation is % x 10
+  unsigned long outInterval = (Foutput_frequency > 0) ?
+      ONESECOND * 1000 / Foutput_frequency : 0;
+  //report each new measurement once in the debug log
+  if (inFreq > 0 && inStart != Flast_input_start) {
+    Flast_input_start = inStart;
+    if (Fserial_debug) {
+      //the queue is also written by the ISR, so it still needs the lock
+      portENTER_CRITICAL(&Fmutex);
+      if (Foutput_frequency > 0) {
+        PushDebugEvent(DEBUG_INTERVAL, inInterval, inFreq,
+                       Foutput_frequency, outInterval);
+      } else {
+        PushDebugEvent(DEBUG_OUTPUT_LOW, Foutput_frequency);
+      }
+      portEXIT_CRITICAL(&Fmutex);
+    }
+  }
+  
   if (idle || outInterval == 0) {
     //nothing to emit: poll for the first pulse or for the idle timeout
     vTaskDelay(pdMS_TO_TICKS(IDLE_POLL_MS));
