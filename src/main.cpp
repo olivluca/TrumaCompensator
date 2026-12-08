@@ -128,7 +128,35 @@ float simulated_altitude;
 float smoothed_altitude = -1.0f; // -1: no valid sample yet
 unsigned long last_bmp_sample;
 
+// --- serial host detection ---
+// The C3 is wired through its USB Serial/JTAG peripheral, which reports
+// whether a host is on the bus: the host sends a SOF packet every millisecond,
+// and the core turns that into HWCDC::isPlugged().  A board with a USB-UART
+// bridge (the WROOM devkit) or a plain UART has no way to tell whether anyone
+// is listening, so there the flag stays under manual (mqtt) control.
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT && \
+    defined(ARDUINO_USB_MODE) && ARDUINO_USB_MODE
+#define SERIAL_HOST_DETECT 1
+#else
+#define SERIAL_HOST_DETECT 0
+#endif
+
 boolean serial_debug = false;
+
+//Follow the USB host: enable the debug output when a computer is plugged in and
+//disable it when it goes away.  Only the transitions are applied, so while the
+//cable stays plugged the mqtt set/debug command keeps working.
+static void FollowSerialHost() {
+#if SERIAL_HOST_DETECT
+  static boolean plugged_before = false;
+  boolean plugged = Serial.isPlugged();
+  if (plugged != plugged_before) {
+    plugged_before = plugged;
+    serial_debug = plugged;
+    compensator.SetSerialDebug(plugged);
+  }
+#endif
+}
 
 #if ENABLE_WIFI
 boolean mqtt_publish = true;
@@ -144,6 +172,7 @@ ESP32MQTTClient  mqttClient;
 
 void CompensatorLoop(void * pvParameters);
 void TestPinLoop(void * pvParameters);
+static void PollSerialCommands();
 
 //the test pulse thread is created on demand and deletes itself when the
 //interval goes back to zero
@@ -342,6 +371,10 @@ void TestPinLoop(void * pvParameters) {
 
 //Main loop, just checks/restarts the wifi and read the altitude
 void loop() {
+  //keep the debug output in step with the USB host (C3 only, see above)
+  FollowSerialHost();
+  //serial console, same commands as the mqtt set topics
+  PollSerialCommands();
   //idempotent: also repairs the case where the interval was re-enabled while
   //the test thread was already exiting
   StartTestTask();
@@ -448,7 +481,10 @@ esp_err_t handleMQTT(esp_mqtt_event_handle_t event) {
   mqttClient.onEventCallback(event);
   return ESP_OK;
 }
+#endif
 
+/* set commands.  They are shared by the mqtt "trumacomp/set/..." topics and the
+   serial console, so a standalone build can be configured the same way. */
 void callback_testpulse(const std::string& payload) {
   int test_pulse_interval=atoi(payload.c_str())*1000;
   compensator.SetTestPulseInterval(test_pulse_interval);
@@ -538,6 +574,7 @@ void callback_level(const std::string& payload) {
 }
 
 void callback_publish(const std::string& payload) {
+#if ENABLE_WIFI
   mqtt_publish=(payload=="1" || payload=="yes" || payload=="true");
   if (serial_debug) {
     if (mqtt_publish) {
@@ -546,8 +583,127 @@ void callback_publish(const std::string& payload) {
       Serial.print("mqtt_publish disabled");
     }
   }
+#else
+  (void)payload;
+  if (serial_debug) {
+    Serial.print("mqtt not compiled in");
+  }
+#endif
 }
 
+/* one set command; the name is what follows trumacomp/set/ on mqtt and the first
+   word on the serial console */
+void HandleSetCommand(const std::string& name, const std::string& payload) {
+  if (name=="testpulse") {
+    callback_testpulse(payload);
+  } else if (name=="testlevel") {
+    callback_level(payload);
+  } else if (name=="dutycycle") {
+    callback_testpulsedutycycle(payload);
+  } else if (name=="altitude") {
+    callback_altitude(payload);
+  } else if (name=="compensation") {
+    callback_compensation(payload);
+  } else if (name=="debug") {
+    callback_debug(payload);
+  } else if (name=="publish") {
+    callback_publish(payload);
+  } else if (serial_debug) {
+    Serial.print("unknown command \"");
+    Serial.print(name.c_str());
+    Serial.print("\", try help");
+  }
+}
+
+/* serial console.  One command per line, in the same form as the mqtt
+   set topics: "<name> <value>", also accepted as "set <name> <value>" or with
+   the full topic name.  Commands are handled even when the debug output is
+   off, so "debug 1" can be typed on a board that has no mqtt. */
+#define SERIAL_LINE_MAX 64
+
+static void PrintSerialHelp() {
+  Serial.println();
+  Serial.println("commands (same as the trumacomp/set/ topics):");
+  Serial.println("  testpulse <ms>       test pulse interval, 0 disables");
+  Serial.println("  testlevel <0|1>      test pulse idle level");
+  Serial.println("  dutycycle <percent>  test pulse duty cycle");
+  Serial.println("  altitude <m>         simulated altitude, -1 stops simulating");
+  Serial.println("  compensation <pct>   compensation factor per 1000m, 0..20");
+  Serial.println("  debug <0|1>          verbose serial output");
+  Serial.println("  publish <0|1>        mqtt publishing");
+  Serial.println("  help                 this list");
+  Serial.println();
+}
+
+static void HandleSerialLine(char *line) {
+  char *p = line;
+  while (*p==' ' || *p=='\t') p++;
+  char *e = p + strlen(p);
+  while (e>p && (e[-1]==' ' || e[-1]=='\t')) e--;
+  *e = 0;
+  if (!*p) {
+    return;
+  }
+  //accept a pasted mqtt topic and an explicit "set"
+  static const char topic_prefix[] = "trumacomp/set/";
+  if (strncmp(p,topic_prefix,sizeof(topic_prefix)-1)==0) {
+    p += sizeof(topic_prefix)-1;
+  }
+  static const char set_prefix[] = "set ";
+  if (strncmp(p,set_prefix,sizeof(set_prefix)-1)==0) {
+    p += sizeof(set_prefix)-1;
+  }
+  char *name = p;
+  char *value = p;
+  while (*value && *value!=' ' && *value!='\t') value++;
+  if (*value) {
+    *value++ = 0;
+    while (*value==' ' || *value=='\t') value++;
+  }
+  if (!*name) {
+    return;
+  }
+  if (strcmp(name,"help")==0) {
+    PrintSerialHelp();
+    return;
+  }
+  HandleSetCommand(name,value);
+  if (serial_debug) {
+    Serial.println("");
+    Serial.flush();
+  }
+}
+
+//drain the receive buffer; called from loop(), so a typed line is handled
+//within a second
+static void PollSerialCommands() {
+  static char line[SERIAL_LINE_MAX];
+  static size_t len = 0;
+  static boolean overflow = false;
+  while (Serial.available()>0) {
+    int c = Serial.read();
+    if (c<0) {
+      break;
+    }
+    if (c=='\n' || c=='\r') {
+      if (len>0 && !overflow) {
+        line[len] = 0;
+        HandleSerialLine(line);
+      }
+      len = 0;
+      overflow = false;
+    } else if (overflow) {
+      //discard the rest of an overlong line instead of running a fragment
+    } else if (len<SERIAL_LINE_MAX-1) {
+      line[len++] = (char)c;
+    } else {
+      overflow = true;
+      len = 0;
+    }
+  }
+}
+
+#if ENABLE_WIFI
 void mqtt_callback(const std::string& topic, const std::string& payload) {
   if (serial_debug) {
     Serial.print("Received mqtt message [");
@@ -556,24 +712,11 @@ void mqtt_callback(const std::string& topic, const std::string& payload) {
     Serial.print(payload.c_str());
     Serial.print("\" ");
   }
-  if (topic=="trumacomp/set/testpulse") {
-    callback_testpulse(payload);
-  } else if (topic=="trumacomp/set/testlevel") {
-    callback_level(payload);
-  } else if (topic=="trumacomp/set/dutycycle") {
-    callback_testpulsedutycycle(payload);
-  } else if (topic=="trumacomp/set/altitude") {
-    callback_altitude(payload);
-  } else if (topic=="trumacomp/set/compensation") {
-    callback_compensation(payload);
-  } else if (topic=="trumacomp/set/debug") {
-    callback_debug(payload);
-  } else if (topic=="trumacomp/set/publish") {
-    callback_publish(payload);
-  } else {
-    if (serial_debug) {
-      Serial.print("unknown topic");
-    }
+  static const char topic_prefix[] = "trumacomp/set/";
+  if (topic.compare(0,sizeof(topic_prefix)-1,topic_prefix)==0) {
+    HandleSetCommand(topic.substr(sizeof(topic_prefix)-1),payload);
+  } else if (serial_debug) {
+    Serial.print("unknown topic");
   }
   if (serial_debug) {
     Serial.println("");

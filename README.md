@@ -35,5 +35,15 @@ The single-core ESP32-C3 is a test platform. With WiFi enabled, scans and
 connection attempts can starve the compensator task, delaying or stretching
 output bursts. Hardware-timing the pulse width does not help, because the next
 burst still has to be scheduled. Remove `-DENABLE_WIFI=1` for a standalone
-build without WiFi, MQTT or OTA.
+build without WiFi, MQTT or OTA. Its USB Serial/JTAG reports whether a host is
+attached, so debug output turns on when a computer is plugged in and off when
+it is unplugged; `trumacomp/set/debug` still applies while the cable stays
+connected.
+
+## Serial console
+
+The serial port accepts the same commands as the `trumacomp/set/` mqtt topics,
+one per line: `compensation 12.5`, `testpulse 500`, `debug 1`, ... `help` lists
+them. Lines are handled within a second. This makes the C3 usable standalone:
+plug in a computer, open the monitor and type the commands there.
 
