@@ -1,13 +1,8 @@
 #include <Arduino.h>
-#ifndef ENABLE_WIFI
-#define ENABLE_WIFI 0
-#endif
-#if ENABLE_WIFI
 #include "wifi.h"
 #include <ESP32MQTTClient.h>
 #include <WiFi.h>
 #include <ArduinoOTA.h>
-#endif
 #include <Wire.h>
 #include <string>
 #include <Adafruit_BMP280.h>
@@ -67,11 +62,27 @@
   #endif
 #endif
 
-#if ENABLE_WIFI
+// --- WiFi enable strap ---
+// WiFi/MQTT/OTA are always compiled in; on the C3 they are switched at run
+// time.  With this pin strapped to ground the radio is started, left open the
+// internal pull-up keeps it off and the burst timing stays clean.  The pin is
+// only read from loop(), and only two consecutive equal readings (about two
+// seconds apart) are acted on, so a switch can be moved while the board runs
+// without a bounce toggling the radio.
+// GPIO4 and GPIO5 are free on the SuperMini; change the define if the strap is
+// wired elsewhere.
+// The devkit has no strap and no spare timing to protect: WiFi is always on.
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+  #ifndef WIFI_STRAP_PIN
+  #define WIFI_STRAP_PIN 4
+  #endif
+#else
+  #define WIFI_STRAP_PIN -1
+#endif
+
 #define STATUS_TOPIC "trumacomp/status/online"
 #define STATUS_OFFLINE "offline"
 #define STATUS_ONLINE "online"
-#endif
 
 // --- standard atmosphere ---
 // The BMP280 is inside the cabin, so its temperature is not the combustion
@@ -119,18 +130,14 @@ static float PressureAltitude(float pressure_pa) {
 // ESP32MQTTClient 1.1.5 publishes std::string, not Arduino String.  Format the
 // float here directly so the payload never passes through the Arduino String
 // type.  Two decimals matches the old String(float) default.
-#if ENABLE_WIFI
 static std::string FloatToPayload(float value) {
   char buffer[24];
   snprintf(buffer, sizeof(buffer), "%.2f", value);
   return std::string(buffer);
 }
-#endif
 
-#if ENABLE_WIFI
 int wificonnections = 0;
 int mqttconnections = 0;
-#endif
 
 //see
 //https://www.circuitstate.com/pinouts/doit-esp32-devkit-v1-wifi-development-board-pinout-diagram-and-reference/
@@ -174,7 +181,6 @@ static void FollowSerialHost() {
 #endif
 }
 
-#if ENABLE_WIFI
 boolean mqtt_publish = true;
 int publish_cycles = -1;
 
@@ -184,7 +190,85 @@ int oldin = true;
 boolean mqttok = false;
 boolean inota = false;
 ESP32MQTTClient  mqttClient;
-#endif
+
+//wifi/mqtt/ota run state: set by the strap, see SetWifiActive()
+boolean wifi_active = false;
+static boolean mqtt_started = false;
+static boolean mqtt_running = false;
+//reported by the event handler; needed because the client can only be stopped
+//and restarted through the IDF handle, see SetMqttRunning()
+static esp_mqtt_client_handle_t mqtt_handle = nullptr;
+
+//configure and start the broker client.  ESP32MQTTClient has no stop(), so it
+//is created once here and switched through its IDF handle from then on.
+static void StartMqtt() {
+  if (mqtt_started) {
+    return;
+  }
+  mqtt_started = true;
+  mqttClient.setURI(MQTT_URI, MQTT_USERNAME, MQTT_PASSWORD);
+  mqttClient.setKeepAlive(30);
+  mqttClient.enableLastWillMessage(STATUS_TOPIC, STATUS_OFFLINE,true);
+  mqttClient.enableDebuggingMessages(false);
+  mqtt_running = mqttClient.loopStart();
+}
+
+//The client can only be stopped and restarted through the IDF handle.  Only a
+//connected client is stopped: stopping one that is waiting to reconnect makes
+//esp_mqtt_client_stop() block until the reconnect timeout expires, which is
+//long enough to upset the task watchdog.  A client that is not connected just
+//keeps retrying in the background, which costs no radio time while WiFi is off.
+static void SetMqttRunning(boolean running) {
+  if (mqtt_handle == nullptr) {
+    return;
+  }
+  if (!running) {
+    if (mqtt_running && mqttClient.isConnected()) {
+      //a clean disconnect does not trigger the last will, so say goodbye first
+      mqttClient.publish(STATUS_TOPIC,STATUS_OFFLINE,1,true);
+      delay(200);
+      mqtt_running = false;
+      esp_mqtt_client_stop(mqtt_handle);
+      mqttok = false;
+    }
+  } else if (!mqtt_running) {
+    mqtt_running = true;
+    esp_mqtt_client_start(mqtt_handle);
+  }
+}
+
+//start or stop wifi, mqtt and ota together.  Turning them off leaves the
+//compensator as the only task, which is what the timing tests need; turning
+//them back on reconnects and resumes publishing without a reboot.
+static void SetWifiActive(boolean active) {
+  if (active == wifi_active) {
+    return;
+  }
+  wifi_active = active;
+  if (active) {
+    if (serial_debug) {
+      Serial.println("wifi enabled");
+    }
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(WLAN_SSID, WLAN_PASS);
+    lastwifi = millis();
+    StartMqtt();
+    SetMqttRunning(true);
+  } else {
+    if (serial_debug) {
+      Serial.println("wifi disabled");
+    }
+    if (wifistarted) {
+      ArduinoOTA.end();
+      wifistarted = false;
+      inota = false;
+    }
+    SetMqttRunning(false);
+    mqttok = false;
+    WiFi.disconnect(true);
+    WiFi.mode(WIFI_OFF);
+  }
+}
 
 void CompensatorLoop(void * pvParameters);
 void TestPinLoop(void * pvParameters);
@@ -217,6 +301,11 @@ static void StartTestTask() {
 void setup() {
   Serial.begin(115200);
 
+#if WIFI_STRAP_PIN >= 0
+  //strapped to ground = wifi/mqtt/ota on, open = off (internal pull-up)
+  pinMode(WIFI_STRAP_PIN, INPUT_PULLUP);
+#endif
+
   //configure the pins and attach the input edge interrupt
   compensator.Begin();
 
@@ -245,21 +334,12 @@ void setup() {
                     Adafruit_BMP280::STANDBY_MS_500); /* Standby time. */
   }
 
-#if ENABLE_WIFI
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WLAN_SSID, WLAN_PASS);
-  lastwifi=millis();
-#endif
+  //the devkit has no strap: start the radio here.  On the C3 loop() starts it
+  //once the switch has settled.
+  #if WIFI_STRAP_PIN<0
+  SetWifiActive(true);
+  #endif
   last_bmp_sample=millis() - BMP_SAMPLE_INTERVAL_MS;
-
-#if ENABLE_WIFI
-  //starts the mqtt connection to the broker
-  mqttClient.setURI(MQTT_URI, MQTT_USERNAME, MQTT_PASSWORD);
-  mqttClient.setKeepAlive(30);
-  mqttClient.enableLastWillMessage(STATUS_TOPIC, STATUS_OFFLINE,true);
-  mqttClient.enableDebuggingMessages(false);
-  mqttClient.loopStart();
-#endif
   
   //watchdog, just in case something goes wrong.  Initialize it before the
   //tasks are created so their esp_task_wdt_add() cannot race the config.
@@ -283,7 +363,6 @@ void setup() {
   //heater output.  Only created when a test interval is configured.
   StartTestTask();
 
-#if ENABLE_WIFI
   //enable OTA  
   ArduinoOTA
         .onStart([]() {
@@ -323,15 +402,16 @@ void setup() {
             else if (error == OTA_END_ERROR) Serial.println("End Failed");
           }
         });
-#endif
 
   //the main loop is monitored too
   esp_task_wdt_add(NULL);
 }
 
-#if ENABLE_WIFI
 //checks and restart the wifi connection
 void CheckWifi() {
+  if (!wifi_active) {
+    return;
+  }
   // check wifi connectivity
   if (WiFi.status()==WL_CONNECTED) {
     lastwifi=millis();
@@ -363,7 +443,6 @@ void CheckWifi() {
     }
   }
 }
-#endif
 
 //Do the compensation
 void CompensatorLoop(void * pvParameters) {
@@ -391,31 +470,41 @@ void loop() {
   FollowSerialHost();
   //serial console, same commands as the mqtt set topics
   PollSerialCommands();
+  //wifi/mqtt/ota follow the strap: off leaves the compensator alone on the
+  //single-core C3, on reconnects and resumes publishing without a reboot
+  #if WIFI_STRAP_PIN>=0
+  static int oldstrap = HIGH;
+  int strap = digitalRead(WIFI_STRAP_PIN);
+  if (strap == oldstrap) {
+    SetWifiActive(strap==LOW);
+  }
+  oldstrap = strap;
+  #endif
   //idempotent: also repairs the case where the interval was re-enabled while
   //the test thread was already exiting
   StartTestTask();
-#if ENABLE_WIFI
-  CheckWifi();
-  if (wifistarted) {
-    ArduinoOTA.handle();
+  if (wifi_active) {
+    CheckWifi();
+    if (wifistarted) {
+      ArduinoOTA.handle();
+    }
   }
-#endif
   esp_task_wdt_reset();
   delay(1000);
-#if ENABLE_WIFI
-  if (mqtt_publish) {
-    if (publish_cycles++ >= 1) {
-      publish_cycles = 0;
+  if (wifi_active) {
+    if (mqtt_publish) {
+      if (publish_cycles++ >= 1) {
+        publish_cycles = 0;
+      }
+    } else {
+      publish_cycles = -1;
     }
-  } else {
-    publish_cycles = -1;
+    if (publish_cycles == 0) {
+      mqttClient.publish("trumacomp/status/infreq",FloatToPayload(compensator.InputFrequency()/1000.0));
+      mqttClient.publish("trumacomp/status/outfreq",FloatToPayload(compensator.OutputFrequency()/1000.0));
+      mqttClient.publish("trumacomp/status/dutycycle",FloatToPayload(compensator.DutyCycle()));
+    }
   }
-  if (publish_cycles == 0) {
-    mqttClient.publish("trumacomp/status/infreq",FloatToPayload(compensator.InputFrequency()/1000.0));
-    mqttClient.publish("trumacomp/status/outfreq",FloatToPayload(compensator.OutputFrequency()/1000.0));
-    mqttClient.publish("trumacomp/status/dutycycle",FloatToPayload(compensator.DutyCycle()));
-  }
-#endif
   // Sample pressure/temperature less often than the 1 s main-loop cadence and
   // smooth the resulting pressure altitude.
   // The first reading happens immediately because last_bmp_sample is initialized
@@ -425,11 +514,9 @@ void loop() {
 
     float temperature = bmp.readTemperature();
     float pressure = bmp.readPressure(); // Pa
-#if ENABLE_WIFI
     if (mqtt_publish) {
       mqttClient.publish("trumacomp/status/temperature",FloatToPayload(temperature));
     }
-#endif
     if (serial_debug) {
       Serial.print("Temperature ");
       Serial.print(temperature);
@@ -468,12 +555,10 @@ void loop() {
     //the compensation_factor is for every 1000m of altitude
     float compensation=altitude*compensation_factor/1000.0;
     compensator.SetCompensation(compensation);
-#if ENABLE_WIFI
     if (publish_cycles == 0) {
       mqttClient.publish("trumacomp/status/altitude",FloatToPayload(altitude));
       mqttClient.publish("trumacomp/status/compensation",FloatToPayload(compensation));
     }
-#endif
     if (serial_debug) {
       Serial.print("Pressure altitude ");
       Serial.print(altitude);
@@ -486,16 +571,16 @@ void loop() {
   compensator.FlushDebugEvents();
 }
 
-#if ENABLE_WIFI
-/* mqtt handling */
+/* mqtt handling.  The handle is kept so the strap can stop and restart the
+   client; the library itself offers no way to do that. */
 esp_err_t handleMQTT(esp_mqtt_event_handle_t event) {
+  mqtt_handle = event->client;
   if (event->event_id==MQTT_EVENT_DISCONNECTED || event->event_id == MQTT_EVENT_ERROR) {
     mqttok=false;
   } 
   mqttClient.onEventCallback(event);
   return ESP_OK;
 }
-#endif
 
 /* set commands.  They are shared by the mqtt "trumacomp/set/..." topics and the
    serial console, so a standalone build can be configured the same way. */
@@ -594,7 +679,6 @@ void callback_level(const std::string& payload) {
 }
 
 void callback_publish(const std::string& payload) {
-#if ENABLE_WIFI
   mqtt_publish=(payload=="1" || payload=="yes" || payload=="true");
   if (serial_debug) {
     if (mqtt_publish) {
@@ -603,12 +687,6 @@ void callback_publish(const std::string& payload) {
       Serial.print("mqtt_publish disabled");
     }
   }
-#else
-  (void)payload;
-  if (serial_debug) {
-    Serial.print("mqtt not compiled in");
-  }
-#endif
 }
 
 /* one set command; the name is what follows trumacomp/set/ on mqtt and the first
@@ -723,7 +801,6 @@ static void PollSerialCommands() {
   }
 }
 
-#if ENABLE_WIFI
 void mqtt_callback(const std::string& topic, const std::string& payload) {
   if (serial_debug) {
     Serial.print("Received mqtt message [");
@@ -764,4 +841,3 @@ void onMqttConnect(esp_mqtt_client_handle_t client) {
   mqttClient.subscribe("trumacomp/set/#",mqtt_callback);
   PublishStatus();
 }
-#endif

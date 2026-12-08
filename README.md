@@ -31,14 +31,16 @@ The dual-core ESP32 devkit is the recommended target with WiFi/MQTT: the
 compensator task is pinned to `ARDUINO_RUNNING_CORE` (core 1) while the WiFi
 task runs on core 0, so scans and reconnects cannot delay the burst schedule.
 
-The single-core ESP32-C3 is a test platform. With WiFi enabled, scans and
-connection attempts can starve the compensator task, delaying or stretching
-output bursts. Hardware-timing the pulse width does not help, because the next
-burst still has to be scheduled. Remove `-DENABLE_WIFI=1` for a standalone
-build without WiFi, MQTT or OTA. Its USB Serial/JTAG reports whether a host is
-attached, so debug output turns on when a computer is plugged in and off when
-it is unplugged; `trumacomp/set/debug` still applies while the cable stays
-connected.
+The single-core ESP32-C3 is a test platform. Its high-priority WiFi task can
+starve the compensator during scans and connection attempts, delaying or
+stretching output bursts, so the radio is off unless `WIFI_STRAP_PIN` (GPIO4 by
+default) is strapped to ground. WiFi, MQTT and OTA are always compiled in and
+are started or stopped whenever the strap changes, even while the board runs; a
+switch is fine, a change is acted on after two equal readings about a second
+apart, and with the strap open the build is the timing-clean standalone one. Its USB
+Serial/JTAG reports whether a host is attached, so debug output turns on when a
+computer is plugged in and off when it is unplugged; `trumacomp/set/debug`
+still applies while the cable stays connected.
 
 ## Serial console
 
