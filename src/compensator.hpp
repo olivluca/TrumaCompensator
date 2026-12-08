@@ -98,12 +98,10 @@ class TCompensator {
         void SetTestPulseInterval(int Avalue) {
             if (Avalue>0) {
                   Ftest_pulse_interval = Avalue;
-                  Ftest_pulse_on = HIGH;
+                  CalcTestDutyCycle();
                 } else {
-                  Ftest_pulse_interval = -Avalue;
-                  Ftest_pulse_on = LOW;
+                  Ftest_pulse_interval = 0;
                 }
-                CalcTestDutyCycle();
         }
         void SetTestPulseDutyCycle(int Avalue) { Ftest_pulse_duty_cycle=Avalue; CalcTestDutyCycle(); }
         void SetTestPulseLevel(int Alevel) { Ftest_pulse_on = Alevel; }
