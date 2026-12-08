@@ -24,3 +24,16 @@ from the heater and sent the pulses to the pump with a different frequency depen
 This repository tries to do the same, using a bmp280 barometric sensor to read the altitude.
 
 **WORK IN PROGRESS**
+
+## Board support
+
+The dual-core ESP32 devkit is the recommended target with WiFi/MQTT: the
+compensator task is pinned to `ARDUINO_RUNNING_CORE` (core 1) while the WiFi
+task runs on core 0, so scans and reconnects cannot delay the burst schedule.
+
+The single-core ESP32-C3 is a test platform. With WiFi enabled, scans and
+connection attempts can starve the compensator task, delaying or stretching
+output bursts. Hardware-timing the pulse width does not help, because the next
+burst still has to be scheduled. Remove `-DENABLE_WIFI=1` for a standalone
+build without WiFi, MQTT or OTA.
+

@@ -1,11 +1,16 @@
 #include <Arduino.h>
+#ifndef ENABLE_WIFI
+#define ENABLE_WIFI 0
+#endif
+#if ENABLE_WIFI
 #include "wifi.h"
 #include <ESP32MQTTClient.h>
 #include <WiFi.h>
+#include <ArduinoOTA.h>
+#endif
 #include <Wire.h>
 #include <string>
 #include <Adafruit_BMP280.h>
-#include <ArduinoOTA.h>
 #include <esp_task_wdt.h>
 #include "compensator.hpp"
 
@@ -62,9 +67,11 @@
   #endif
 #endif
 
+#if ENABLE_WIFI
 #define STATUS_TOPIC "trumacomp/status/online"
 #define STATUS_OFFLINE "offline"
 #define STATUS_ONLINE "online"
+#endif
 
 // --- standard atmosphere ---
 // The BMP280 is inside the cabin, so its temperature is not the combustion
@@ -96,14 +103,18 @@ static float PressureAltitude(float pressure_pa) {
 // ESP32MQTTClient 1.1.5 publishes std::string, not Arduino String.  Format the
 // float here directly so the payload never passes through the Arduino String
 // type.  Two decimals matches the old String(float) default.
+#if ENABLE_WIFI
 static std::string FloatToPayload(float value) {
   char buffer[24];
   snprintf(buffer, sizeof(buffer), "%.2f", value);
   return std::string(buffer);
 }
+#endif
 
+#if ENABLE_WIFI
 int wificonnections = 0;
 int mqttconnections = 0;
+#endif
 
 //see
 //https://www.circuitstate.com/pinouts/doit-esp32-devkit-v1-wifi-development-board-pinout-diagram-and-reference/
@@ -119,6 +130,7 @@ unsigned long last_bmp_sample;
 
 boolean serial_debug = false;
 
+#if ENABLE_WIFI
 boolean mqtt_publish = true;
 int publish_cycles = -1;
 
@@ -128,6 +140,7 @@ int oldin = true;
 boolean mqttok = false;
 boolean inota = false;
 ESP32MQTTClient  mqttClient;
+#endif
 
 void CompensatorLoop(void * pvParameters);
 void TestPinLoop(void * pvParameters);
@@ -187,17 +200,21 @@ void setup() {
                     Adafruit_BMP280::STANDBY_MS_500); /* Standby time. */
   }
 
+#if ENABLE_WIFI
   WiFi.mode(WIFI_STA);
   WiFi.begin(WLAN_SSID, WLAN_PASS);
   lastwifi=millis();
-  last_bmp_sample=lastwifi - BMP_SAMPLE_INTERVAL_MS;
+#endif
+  last_bmp_sample=millis() - BMP_SAMPLE_INTERVAL_MS;
 
+#if ENABLE_WIFI
   //starts the mqtt connection to the broker
   mqttClient.setURI(MQTT_URI, MQTT_USERNAME, MQTT_PASSWORD);
   mqttClient.setKeepAlive(30);
   mqttClient.enableLastWillMessage(STATUS_TOPIC, STATUS_OFFLINE,true);
   mqttClient.enableDebuggingMessages(false);
   mqttClient.loopStart();
+#endif
   
   //watchdog, just in case something goes wrong.  Initialize it before the
   //tasks are created so their esp_task_wdt_add() cannot race the config.
@@ -261,11 +278,13 @@ void setup() {
             else if (error == OTA_END_ERROR) Serial.println("End Failed");
           }
         });
+#endif
 
   //the main loop is monitored too
   esp_task_wdt_add(NULL);
 }
 
+#if ENABLE_WIFI
 //checks and restart the wifi connection
 void CheckWifi() {
   // check wifi connectivity
@@ -299,6 +318,7 @@ void CheckWifi() {
     }
   }
 }
+#endif
 
 //Do the compensation
 void CompensatorLoop(void * pvParameters) {
@@ -322,12 +342,18 @@ void TestPinLoop(void * pvParameters) {
 
 //Main loop, just checks/restarts the wifi and read the altitude
 void loop() {
+  //idempotent: also repairs the case where the interval was re-enabled while
+  //the test thread was already exiting
+  StartTestTask();
+#if ENABLE_WIFI
   CheckWifi();
   if (wifistarted) {
     ArduinoOTA.handle();
   }
+#endif
   esp_task_wdt_reset();
   delay(1000);
+#if ENABLE_WIFI
   if (mqtt_publish) {
     if (publish_cycles++ >= 1) {
       publish_cycles = 0;
@@ -340,6 +366,7 @@ void loop() {
     mqttClient.publish("trumacomp/status/outfreq",FloatToPayload(compensator.OutputFrequency()/1000.0));
     mqttClient.publish("trumacomp/status/dutycycle",FloatToPayload(compensator.DutyCycle()));
   }
+#endif
   // Sample pressure/temperature less often than the 1 s main-loop cadence and
   // smooth the resulting pressure altitude.
   // The first reading happens immediately because last_bmp_sample is initialized
@@ -349,9 +376,11 @@ void loop() {
 
     float temperature = bmp.readTemperature();
     float pressure = bmp.readPressure(); // Pa
+#if ENABLE_WIFI
     if (mqtt_publish) {
       mqttClient.publish("trumacomp/status/temperature",FloatToPayload(temperature));
     }
+#endif
     if (serial_debug) {
       Serial.print("Temperature ");
       Serial.print(temperature);
@@ -392,10 +421,12 @@ void loop() {
     //the compensation_factor is for every 1000m of altitude
     float compensation=altitude*compensation_factor/1000.0;
     compensator.SetCompensation(compensation);
+#if ENABLE_WIFI
     if (publish_cycles == 0) {
       mqttClient.publish("trumacomp/status/altitude",FloatToPayload(altitude));
       mqttClient.publish("trumacomp/status/compensation",FloatToPayload(compensation));
     }
+#endif
     if (serial_debug) {
       Serial.print("Pressure altitude ");
       Serial.print(altitude);
@@ -408,6 +439,7 @@ void loop() {
   compensator.FlushDebugEvents();
 }
 
+#if ENABLE_WIFI
 /* mqtt handling */
 esp_err_t handleMQTT(esp_mqtt_event_handle_t event) {
   if (event->event_id==MQTT_EVENT_DISCONNECTED || event->event_id == MQTT_EVENT_ERROR) {
@@ -569,3 +601,4 @@ void onMqttConnect(esp_mqtt_client_handle_t client) {
   mqttClient.subscribe("trumacomp/set/#",mqtt_callback);
   PublishStatus();
 }
+#endif
