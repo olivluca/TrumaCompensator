@@ -1,15 +1,18 @@
 #include "compensator.hpp"
+#include "driver/ledc.h"
 
 #define PULSE_DURATION 40000 //40ms
-//the output burst is gated on the same 3ms pwm grid, so its real high time is
-//always an integer number of periods (39.0 or 42.0ms for a 40ms request).
-//43ms spans 14 or 15 periods, so the burst is never shorter than the nominal
-//40ms, at the cost of a small deliberate increase in the energisation time.
+//the output burst is gated on the same 3ms pwm grid: the counter is reset
+//when the burst starts, but the new duty is only latched at the next
+//overflow, so the burst loses one period at the head.  43ms is therefore
+//14 complete periods (42ms) every time, never shorter than the nominal 40ms.
 #define OUTPUT_PULSE_DURATION 43000 //43ms
 #define MIN_PULSE_INTERVAL (PULSE_DURATION*2)
 #define ONESECOND 1000000
-//vTaskDelay() takes ticks, the durations above are microseconds
-#define US_TO_TICKS(us) pdMS_TO_TICKS((us) / 1000)
+//vTaskDelay() takes ticks, the durations above are microseconds.  Round to
+//the nearest millisecond: truncating would shorten every cycle by up to 1ms,
+//always in the same direction, which biases the output frequency high.
+#define US_TO_TICKS(us) pdMS_TO_TICKS(((us) + 500) / 1000)
 //poll interval while no burst is scheduled: waiting for the first pulse or for
 //the idle timeout to expire
 #define IDLE_POLL_MS 10
@@ -24,6 +27,18 @@
 // channels 0 and 2 use different LEDC timers on all supported chips
 #define OUTPUT_PWM_CHANNEL 0
 #define TEST_PWM_CHANNEL 2
+//ledcSetup() derives the group from the channel (channel / 8), so channels 0
+//and 2 always land in group 0, which is the high speed group only on the chips
+//that have one; on the others group 0 is the low speed group.
+#if SOC_LEDC_SUPPORT_HS_MODE
+#define PWM_SPEED_MODE LEDC_HIGH_SPEED_MODE
+#else
+#define PWM_SPEED_MODE LEDC_LOW_SPEED_MODE
+#endif
+//channels 0 and 2 always use timers 0 and 1, so resetting one never disturbs
+//the other
+#define OUTPUT_PWM_TIMER LEDC_TIMER_0
+#define TEST_PWM_TIMER LEDC_TIMER_1
 
 // pwm measurement (input side) is based on the measured on-time and period;
 // the generated pwm (output side) always runs at the fixed PWM_PERIOD.
@@ -354,6 +369,11 @@ void TCompensator::Loop()
   }
 
   // --- normal output: hardware pwm, gated for the 43ms burst ---
+  //restart the counter so every burst starts on the same pwm phase: the duty
+  //written below is latched at the next overflow, so the first pulse begins
+  //one PWM_PERIOD from here and the burst always spans the same number of
+  //complete periods instead of 14 or 15 depending on where the burst landed.
+  ledc_timer_rst(PWM_SPEED_MODE, OUTPUT_PWM_TIMER);
   ledcWrite(OUTPUT_PWM_CHANNEL, RatioToDuty(pwmOn, pwmTime));
   if (Fledpin >= 0) {
     digitalWrite(Fledpin, Fled_active_low ? LOW : HIGH);
@@ -384,6 +404,10 @@ bool TCompensator::TestLoop()
   if (Ftest_pulse_on == LOW) {
     testDuty = PWM_FULL_DUTY - testDuty;
   }
+  //same phase lock as the normal output: the duty below is latched at the
+  //next overflow, so the pulse always starts one PWM_PERIOD after the reset
+  //instead of at whatever phase the free running timer happened to be in
+  ledc_timer_rst(PWM_SPEED_MODE, TEST_PWM_TIMER);
   ledcWrite(TEST_PWM_CHANNEL, testDuty);
   vTaskDelay(US_TO_TICKS(PULSE_DURATION));
   ledcWrite(TEST_PWM_CHANNEL, Ftest_pulse_on == LOW ? PWM_FULL_DUTY : 0);
