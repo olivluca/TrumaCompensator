@@ -189,52 +189,58 @@ boolean wifistarted = false;
 int oldin = true;
 boolean mqttok = false;
 boolean inota = false;
-ESP32MQTTClient  mqttClient;
+//the broker client only exists while the radio is on: it is created when the
+//strap enables wifi and deleted when the strap disables it, so nothing keeps
+//retrying in the background after the radio is gone
+static ESP32MQTTClient *mqttClient = nullptr;
 
 //wifi/mqtt/ota run state: set by the strap, see SetWifiActive()
 boolean wifi_active = false;
-static boolean mqtt_started = false;
-static boolean mqtt_running = false;
-//reported by the event handler; needed because the client can only be stopped
-//and restarted through the IDF handle, see SetMqttRunning()
-static esp_mqtt_client_handle_t mqtt_handle = nullptr;
 
-//configure and start the broker client.  ESP32MQTTClient has no stop(), so it
-//is created once here and switched through its IDF handle from then on.
+//configure and start the broker client.
 static void StartMqtt() {
-  if (mqtt_started) {
+  if (mqttClient != nullptr) {
     return;
   }
-  mqtt_started = true;
-  mqttClient.setURI(MQTT_URI, MQTT_USERNAME, MQTT_PASSWORD);
-  mqttClient.setKeepAlive(30);
-  mqttClient.enableLastWillMessage(STATUS_TOPIC, STATUS_OFFLINE,true);
-  mqttClient.enableDebuggingMessages(false);
-  mqtt_running = mqttClient.loopStart();
+  ESP32MQTTClient *client = new ESP32MQTTClient();
+  client->setURI(MQTT_URI, MQTT_USERNAME, MQTT_PASSWORD);
+  client->setKeepAlive(30);
+  client->enableLastWillMessage(STATUS_TOPIC, STATUS_OFFLINE,true);
+  client->enableDebuggingMessages(false);
+  if (!client->loopStart()) {
+    //loopStart() already destroyed the IDF handle, so this is immediate
+    delete client;
+    return;
+  }
+  mqttClient = client;
 }
 
-//The client can only be stopped and restarted through the IDF handle.  Only a
-//connected client is stopped: stopping one that is waiting to reconnect makes
-//esp_mqtt_client_stop() block until the reconnect timeout expires, which is
-//long enough to upset the task watchdog.  A client that is not connected just
-//keeps retrying in the background, which costs no radio time while WiFi is off.
-static void SetMqttRunning(boolean running) {
-  if (mqtt_handle == nullptr) {
+//Delete the client to stop it: the library offers no stop().  The radio is
+//already off at this point, so the broker sees the link drop and raises the
+//retained last will (that is how "offline" reaches the status topic; a clean
+//disconnect would cancel it and leave the retained "online" behind).  The
+//stop then waits for the esp-mqtt task to notice: normally one poll (<1s,
+//hidden by the main loop's own 1s sleep), longer if the client is already
+//sitting in its reconnect wait, and longer still if it holds its API lock in
+//a connect attempt.  The compensator keeps running in its own task and the
+//radio is quiet, so the main task is simply taken off the watchdog for the
+//wait instead of resetting the board.
+static void StopMqtt() {
+  if (mqttClient == nullptr) {
     return;
   }
-  if (!running) {
-    if (mqtt_running && mqttClient.isConnected()) {
-      //a clean disconnect does not trigger the last will, so say goodbye first
-      mqttClient.publish(STATUS_TOPIC,STATUS_OFFLINE,1,true);
-      delay(200);
-      mqtt_running = false;
-      esp_mqtt_client_stop(mqtt_handle);
-      mqttok = false;
-    }
-  } else if (!mqtt_running) {
-    mqtt_running = true;
-    esp_mqtt_client_start(mqtt_handle);
-  }
+  mqttok = false;
+  esp_task_wdt_delete(NULL);
+  delete mqttClient;
+  mqttClient = nullptr;
+  esp_task_wdt_add(NULL);
+}
+
+//publish only while a broker client exists; the sensor sampling runs whether
+//or not the radio is on
+static bool Publish(const std::string &topic, const std::string &payload,
+                    int qos = 0, bool retain = false) {
+  return mqttClient != nullptr && mqttClient->publish(topic, payload, qos, retain);
 }
 
 //start or stop wifi, mqtt and ota together.  Turning them off leaves the
@@ -253,7 +259,6 @@ static void SetWifiActive(boolean active) {
     WiFi.begin(WLAN_SSID, WLAN_PASS);
     lastwifi = millis();
     StartMqtt();
-    SetMqttRunning(true);
   } else {
     if (serial_debug) {
       Serial.println("wifi disabled");
@@ -263,10 +268,11 @@ static void SetWifiActive(boolean active) {
       wifistarted = false;
       inota = false;
     }
-    SetMqttRunning(false);
-    mqttok = false;
+    //turn the radio off first, then delete the client: the broker then raises
+    //the last will, which is what announces the device as offline
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
+    StopMqtt();
   }
 }
 
@@ -500,9 +506,9 @@ void loop() {
       publish_cycles = -1;
     }
     if (publish_cycles == 0) {
-      mqttClient.publish("trumacomp/status/infreq",FloatToPayload(compensator.InputFrequency()/1000.0));
-      mqttClient.publish("trumacomp/status/outfreq",FloatToPayload(compensator.OutputFrequency()/1000.0));
-      mqttClient.publish("trumacomp/status/dutycycle",FloatToPayload(compensator.DutyCycle()));
+      Publish("trumacomp/status/infreq",FloatToPayload(compensator.InputFrequency()/1000.0));
+      Publish("trumacomp/status/outfreq",FloatToPayload(compensator.OutputFrequency()/1000.0));
+      Publish("trumacomp/status/dutycycle",FloatToPayload(compensator.DutyCycle()));
     }
   }
   // Sample pressure/temperature less often than the 1 s main-loop cadence and
@@ -515,7 +521,7 @@ void loop() {
     float temperature = bmp.readTemperature();
     float pressure = bmp.readPressure(); // Pa
     if (mqtt_publish) {
-      mqttClient.publish("trumacomp/status/temperature",FloatToPayload(temperature));
+      Publish("trumacomp/status/temperature",FloatToPayload(temperature));
     }
     if (serial_debug) {
       Serial.print("Temperature ");
@@ -556,8 +562,8 @@ void loop() {
     float compensation=altitude*compensation_factor/1000.0;
     compensator.SetCompensation(compensation);
     if (publish_cycles == 0) {
-      mqttClient.publish("trumacomp/status/altitude",FloatToPayload(altitude));
-      mqttClient.publish("trumacomp/status/compensation",FloatToPayload(compensation));
+      Publish("trumacomp/status/altitude",FloatToPayload(altitude));
+      Publish("trumacomp/status/compensation",FloatToPayload(compensation));
     }
     if (serial_debug) {
       Serial.print("Pressure altitude ");
@@ -571,14 +577,15 @@ void loop() {
   compensator.FlushDebugEvents();
 }
 
-/* mqtt handling.  The handle is kept so the strap can stop and restart the
-   client; the library itself offers no way to do that. */
+/* mqtt handling.  The library registers this as the event handler; events can
+   only arrive while a client exists, but the pointer is checked anyway. */
 esp_err_t handleMQTT(esp_mqtt_event_handle_t event) {
-  mqtt_handle = event->client;
   if (event->event_id==MQTT_EVENT_DISCONNECTED || event->event_id == MQTT_EVENT_ERROR) {
     mqttok=false;
   } 
-  mqttClient.onEventCallback(event);
+  if (mqttClient != nullptr) {
+    mqttClient->onEventCallback(event);
+  }
   return ESP_OK;
 }
 
@@ -822,12 +829,12 @@ void mqtt_callback(const std::string& topic, const std::string& payload) {
 }
 
 void PublishStatus() {
-  mqttClient.publish(STATUS_TOPIC,STATUS_ONLINE,2,true);
+  Publish(STATUS_TOPIC,STATUS_ONLINE,2,true);
   //publish bmp with retain
   if (bmpok) {
-    mqttClient.publish("trumacomp/status/bmpdetected","yes",0,true);
+    Publish("trumacomp/status/bmpdetected","yes",0,true);
   } else {
-    mqttClient.publish("trumacomp/status/bmpdetected","no",0,true);
+    Publish("trumacomp/status/bmpdetected","no",0,true);
   }
 }
 
@@ -838,6 +845,8 @@ void onMqttConnect(esp_mqtt_client_handle_t client) {
   if (serial_debug) {
     Serial.println("mqtt connected");
   }
-  mqttClient.subscribe("trumacomp/set/#",mqtt_callback);
+  if (mqttClient != nullptr) {
+    mqttClient->subscribe("trumacomp/set/#",mqtt_callback);
+  }
   PublishStatus();
 }
