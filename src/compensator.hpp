@@ -4,6 +4,8 @@
 
 #define PWM_PERIOD 3000 //3ms
 #define DEBUG_EVENT_COUNT 16
+//test pulse intervals below this (zero included) mean "no test pulses"
+#define TEST_PULSE_MIN_INTERVAL 100000 //100ms
 
 class TCompensator {
     private:
@@ -16,8 +18,6 @@ class TCompensator {
         //status led, -1 disables it
         int Fledpin;
         bool Fled_active_low;
-        unsigned long Foutput_pulse_start;
-        boolean Fidle_memory;
 
         // --- state shared between the ISR and Loop() ---
         //micros when the last incoming pulse started
@@ -42,13 +42,7 @@ class TCompensator {
         unsigned long FRisingEdgeTime;
         int FPulseCount;
 
-        //last duty values written to the LEDC hardware (task context only)
-        uint32_t Foutput_duty_written;
-        uint32_t Ftest_duty_written;
-
-        // --- test pulse state, shared between Loop() and the MQTT setters ---
-        //micros when the last test pulse started
-        unsigned long Ftest_pulse_start;
+        // --- test pulse state, shared between TestLoop() and the MQTT setters ---
         //interval of the test pulses
         volatile unsigned long Ftest_pulse_interval=500*1000;
         //duty cycle of the test pulses
@@ -95,9 +89,12 @@ class TCompensator {
                      bool led_active_low = false);
         void Begin();
         void Loop();
+        //emits one test burst; returns false when the test output is disabled
+        bool TestLoop();
         void InterruptManager();
         void FlushDebugEvents();
         void SetCompensation(float AValue) { Fcompensation = trunc(AValue*10); }
+        bool TestPulseEnabled() { return Ftest_pulse_interval >= TEST_PULSE_MIN_INTERVAL; }
         void SetTestPulseInterval(int Avalue) {
             if (Avalue>0) {
                   Ftest_pulse_interval = Avalue;

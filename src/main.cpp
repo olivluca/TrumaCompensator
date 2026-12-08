@@ -130,6 +130,31 @@ boolean inota = false;
 ESP32MQTTClient  mqttClient;
 
 void CompensatorLoop(void * pvParameters);
+void TestPinLoop(void * pvParameters);
+
+//the test pulse thread is created on demand and deletes itself when the
+//interval goes back to zero
+static volatile bool test_task_running = false;
+//StartTestTask() can be called from setup(), loop() and the MQTT task, so the
+//check-and-set needs to be atomic
+static portMUX_TYPE test_task_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static void StartTestTask() {
+  portENTER_CRITICAL(&test_task_mux);
+  bool start = !test_task_running && compensator.TestPulseEnabled();
+  if (start) {
+    test_task_running = true;
+  }
+  portEXIT_CRITICAL(&test_task_mux);
+  if (!start) {
+    return;
+  }
+  if (xTaskCreate(TestPinLoop, "TestPinLoop", 2048, NULL, 1, NULL) != pdPASS) {
+    portENTER_CRITICAL(&test_task_mux);
+    test_task_running = false;
+    portEXIT_CRITICAL(&test_task_mux);
+  }
+}
 
 void setup() {
   Serial.begin(115200);
@@ -174,16 +199,29 @@ void setup() {
   mqttClient.enableDebuggingMessages(false);
   mqttClient.loopStart();
   
-  //manage the compensator in it's own thread
-  xTaskCreate (
+  //watchdog, just in case something goes wrong.  Initialize it before the
+  //tasks are created so their esp_task_wdt_add() cannot race the config.
+  esp_task_wdt_init(10,true);
+
+  //manage the compensator in it's own thread.  Pin it to the Arduino core so
+  //it can never be scheduled on the core that runs the WiFi task; that task
+  //runs at a much higher priority and starves the burst scheduler during
+  //scans/reconnects (observable on the single-core C3).
+  xTaskCreatePinnedToCore (
       CompensatorLoop,     // Function to implement the task
       "CompensatorLoop",   // Name of the task
       3000,      // Stack size in bytes
       NULL,      // Task input parameter
       1,         // Priority of the task (same as the main loop otherwise the main loop would never run)
-      NULL      // Task handle
+      NULL,      // Task handle
+      ARDUINO_RUNNING_CORE // Task core (1 on ESP32, 0 on C3)
     );
 
+  //test pulses in their own thread: a long test interval must not delay the
+  //heater output.  Only created when a test interval is configured.
+  StartTestTask();
+
+#if ENABLE_WIFI
   //enable OTA  
   ArduinoOTA
         .onStart([]() {
@@ -224,8 +262,7 @@ void setup() {
           }
         });
 
-  //watchdog, just in case something goes wrong
-  esp_task_wdt_init(10,true);
+  //the main loop is monitored too
   esp_task_wdt_add(NULL);
 }
 
@@ -270,7 +307,18 @@ void CompensatorLoop(void * pvParameters) {
     compensator.Loop();
     esp_task_wdt_reset();
   }
-};
+}
+
+void TestPinLoop(void * pvParameters) {
+  //TestLoop() emits one burst per call and returns false once the interval is
+  //cleared, at which point this thread removes itself
+  while(compensator.TestLoop()) {
+  }
+  portENTER_CRITICAL(&test_task_mux);
+  test_task_running = false;
+  portEXIT_CRITICAL(&test_task_mux);
+  vTaskDelete(NULL);
+}
 
 //Main loop, just checks/restarts the wifi and read the altitude
 void loop() {
@@ -372,6 +420,8 @@ esp_err_t handleMQTT(esp_mqtt_event_handle_t event) {
 void callback_testpulse(const std::string& payload) {
   int test_pulse_interval=atoi(payload.c_str())*1000;
   compensator.SetTestPulseInterval(test_pulse_interval);
+  //no thread yet? start it.  zero stops it (it deletes itself)
+  StartTestTask();
   if (serial_debug) {
     Serial.print("set test_pulse_interval to ");
     Serial.print(test_pulse_interval);

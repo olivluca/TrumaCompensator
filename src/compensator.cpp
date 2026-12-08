@@ -8,6 +8,11 @@
 #define OUTPUT_PULSE_DURATION 43000 //43ms
 #define MIN_PULSE_INTERVAL (PULSE_DURATION*2)
 #define ONESECOND 1000000
+//vTaskDelay() takes ticks, the durations above are microseconds
+#define US_TO_TICKS(us) pdMS_TO_TICKS((us) / 1000)
+//poll interval while no burst is scheduled: waiting for the first pulse or for
+//the idle timeout to expire
+#define IDLE_POLL_MS 10
 
 // The generated pwm (output side) always runs at the fixed PWM_PERIOD; the
 // input pwm period and on-time are measured from the actual input edges.  The
@@ -59,8 +64,6 @@ TCompensator::TCompensator(int input, int output, int testpin, int ledpin,
     portMUX_INITIALIZE(&Fmutex);
 
     Fidle=true;
-    Fidle_memory=true;
-    Ftest_pulse_start=micros();
     Finput_frequency=0;
     Foutput_frequency=0;
     Fserial_debug=false;
@@ -69,8 +72,7 @@ TCompensator::TCompensator(int input, int output, int testpin, int ledpin,
     //bootstrap state, so the first edges never use uninitialised values
     Finput_pulse_start=0;
     Finput_pulse_interval=2*ONESECOND;
-    Foutput_pulse_start=0;
-    Foutput_pulse_interval=10*ONESECOND;
+    Foutput_pulse_interval=0;
     FPulseCount=0;
     FRisingEdgeTime=micros();
     ResetPwm();
@@ -91,16 +93,13 @@ void TCompensator::Begin()
     ledcSetup(OUTPUT_PWM_CHANNEL, PWM_FREQUENCY, PWM_RESOLUTION_BITS);
     ledcAttachPin(Foutput, OUTPUT_PWM_CHANNEL);
     ledcWrite(OUTPUT_PWM_CHANNEL, 0);
-    Foutput_duty_written = 0;
 
     //test output: hardware pwm, start at its idle level
     pinMode(Ftestpin, OUTPUT);
     digitalWrite(Ftestpin, LOW);
     ledcSetup(TEST_PWM_CHANNEL, PWM_FREQUENCY, PWM_RESOLUTION_BITS);
     ledcAttachPin(Ftestpin, TEST_PWM_CHANNEL);
-    uint32_t test_idle = (Ftest_pulse_on == HIGH) ? 0 : PWM_FULL_DUTY;
-    ledcWrite(TEST_PWM_CHANNEL, test_idle);
-    Ftest_duty_written = test_idle;
+    ledcWrite(TEST_PWM_CHANNEL, (Ftest_pulse_on == HIGH) ? 0 : PWM_FULL_DUTY);
 
     attachInterruptArg(Finput, im, this, CHANGE);
 }
@@ -126,7 +125,7 @@ void TCompensator::InterruptManager() {
         FPulseCount=0;
         ResetPwm();
         Finput_pulse_start=now;
-        Foutput_pulse_interval=10 * ONESECOND; //unknown, start with ten seconds
+        Foutput_pulse_interval=0; //unknown, block the output pulse generation
         Finput_pulse_interval=2 * ONESECOND; //unknown, start with 2 seconds
         Fidle=false;
       } else {
@@ -328,62 +327,52 @@ void TCompensator::Loop()
                      Finput_pulse_interval);
     }
   }
-  if (Fidle_memory && !Fidle) {
-    Foutput_pulse_start = now;
-  }
-  Fidle_memory = Fidle;
+  boolean idle = Fidle;
   unsigned long outInterval = Foutput_pulse_interval;
   unsigned long pwmTime = FPwmTime;
   unsigned long pwmOn = FPwmOnTime;
   portEXIT_CRITICAL(&Fmutex);
 
-  // --- normal output: hardware pwm, gated for the 40ms burst ---
-  bool outBurst = false;
-  if (!Fidle_memory) {
-    if (now-Foutput_pulse_start>=outInterval) {
-      Foutput_pulse_start=now;
-    }
-    outBurst = (now-Foutput_pulse_start) < OUTPUT_PULSE_DURATION;
+  if (idle || outInterval == 0) {
+    //nothing to emit: poll for the first pulse or for the idle timeout
+    vTaskDelay(pdMS_TO_TICKS(IDLE_POLL_MS));
+    return;
   }
-  uint32_t outDuty = outBurst ? RatioToDuty(pwmOn, pwmTime) : 0;
-  if (outDuty != Foutput_duty_written) {
-    ledcWrite(OUTPUT_PWM_CHANNEL, outDuty);
-    Foutput_duty_written = outDuty;
-  }
+
+  // --- normal output: hardware pwm, gated for the 43ms burst ---
+  ledcWrite(OUTPUT_PWM_CHANNEL, RatioToDuty(pwmOn, pwmTime));
   if (Fledpin >= 0) {
-    bool ledOn = outBurst;
-    if (Fled_active_low) {
-      ledOn = !ledOn;
-    }
-    digitalWrite(Fledpin, ledOn ? HIGH : LOW);
+    digitalWrite(Fledpin, Fled_active_low ? LOW : HIGH);
+  }
+  vTaskDelay(US_TO_TICKS(OUTPUT_PULSE_DURATION));
+  ledcWrite(OUTPUT_PWM_CHANNEL, 0);
+  if (Fledpin >= 0) {
+    digitalWrite(Fledpin, Fled_active_low ? HIGH : LOW);
+  }
+  //burst and gap together make one output period.  The guard matters because
+  //the subtraction is unsigned: an interval shorter than the burst would wrap
+  //and sleep for hours.
+  unsigned long rest = outInterval > OUTPUT_PULSE_DURATION
+                     ? outInterval - OUTPUT_PULSE_DURATION : 0;
+  vTaskDelay(US_TO_TICKS(rest));
+}
+
+bool TCompensator::TestLoop()
+{
+  //intervals below 100ms (zero included) mean the test output is off; the
+  //100ms floor also guarantees a gap longer than the burst below.
+  unsigned long interval = Ftest_pulse_interval;
+  if (interval < TEST_PULSE_MIN_INTERVAL) {
+    return false;
   }
 
-  // --- test output: hardware pwm, same 40ms bursts, polarity selectable ---
-  uint8_t testOn = Ftest_pulse_on;
-  unsigned long testInterval = Ftest_pulse_interval;
-  unsigned long testOnTime = Ftest_pulse_duty_on;
-
-  bool testBurst;
-  if (testInterval<100000) {
-    Ftest_pulse_start=now;
-    testBurst = false;
-  } else {
-    if (now-Ftest_pulse_start>=testInterval) {
-      Ftest_pulse_start=now;
-    }
-    testBurst = (now-Ftest_pulse_start) < PULSE_DURATION;
+  uint32_t testDuty = UsToDuty(Ftest_pulse_duty_on);
+  if (Ftest_pulse_on == LOW) {
+    testDuty = PWM_FULL_DUTY - testDuty;
   }
-  uint32_t testDuty;
-  if (testBurst) {
-    testDuty = UsToDuty(testOnTime);
-    if (testOn == LOW) {
-      testDuty = PWM_FULL_DUTY - testDuty;
-    }
-  } else {
-    testDuty = (testOn == HIGH) ? 0 : PWM_FULL_DUTY;
-  }
-  if (testDuty != Ftest_duty_written) {
-    ledcWrite(TEST_PWM_CHANNEL, testDuty);
-    Ftest_duty_written = testDuty;
-  }
+  ledcWrite(TEST_PWM_CHANNEL, testDuty);
+  vTaskDelay(US_TO_TICKS(PULSE_DURATION));
+  ledcWrite(TEST_PWM_CHANNEL, Ftest_pulse_on == LOW ? PWM_FULL_DUTY : 0);
+  vTaskDelay(US_TO_TICKS(interval - PULSE_DURATION));
+  return true;
 }
